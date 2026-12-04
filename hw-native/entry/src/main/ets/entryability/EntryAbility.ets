@@ -33,7 +33,7 @@ const DOMAIN = 0x0000;
  * 用途：装机后 `hdc shell hilog -x | grep SuenMoneyBuild` 就能确认「设备上跑的到底是哪一版」，
  * 不用再去比对 hap 哈希（设备上 /data/app 下的 hap 没权限读）。
  */
-const CLIENT_BUILD = '2026-10-29.2';
+const CLIENT_BUILD = '2026-12-04.1';
 
 /**
  * 冷启动的异步初始化。
@@ -132,6 +132,8 @@ export default class EntryAbility extends UIAbility {
      * 冷启动在 `loadRoot` 里也做同样一次，两者合起来覆盖
      * 「无进程启动 / 挂起后唤醒 / 后台回前台」三种情况。
      */
+    // 回到前台检查是否跨网并解除离线冷却（若网络已切则重置选路，否则沿用当前或由 ApiClient 自动切换）
+    NetworkMonitor.checkOnForeground();
     void SyncEngine.syncNow().catch(() => {
     });
     // 校准系统深浅：后台期间系统可能已经切过，而 environment 回调未必送达

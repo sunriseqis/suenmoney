@@ -13,7 +13,7 @@ import { router } from '@kit.ArkUI';
 import { SyncEngine } from '../common/sync/SyncEngine';
 import { AuthStore } from '../common/auth/AuthStore';
 import { ApiError } from '../common/net/ApiError';
-import { ServerConfig } from '../common/net/ServerConfig';
+import { ServerConfig, normalizeServerUrl } from '../common/net/ServerConfig';
 import { ProbeResult, ServerRouter } from '../common/net/ServerRouter';
 import { THEME_STORAGE_KEY, ThemeManager } from '../common/theme/ThemeManager';
 import { FOCUS_RING, radiusOf, outlineStrongOf, fontMonoOf, fieldTextColor, fieldHintColor } from '../common/ui/UiStyle';
@@ -51,19 +51,33 @@ struct LoginPage {
     return this.serverUrl.trim();
   }
 
+  /** 合并手填地址到候选列表首位（保留其余备用地址，不把设置页配好的多地址清空） */
+  private mergedServers(primary: string): string[] {
+    const clean = normalizeServerUrl(primary);
+    const merged: string[] = [clean];
+    for (const u of ServerConfig.get().allServers) {
+      const item = normalizeServerUrl(u);
+      if (item !== '' && !merged.includes(item)) {
+        merged.push(item);
+      }
+    }
+    return merged;
+  }
+
   /** 保存这一个地址（登录前手填的地址，作为候选列表首项） */
   private async saveServer(): Promise<void> {
-    const url = this.filledServer();
+    const url = normalizeServerUrl(this.filledServer());
     if (url === '') {
       return;
     }
-    await ServerConfig.get().setServers([url], url);
+    await ServerConfig.get().setServers(this.mergedServers(url), url);
+    ServerRouter.reset();
     this.probeText = '已保存';
   }
 
   /** 探活这一个地址，点亮连通指示 */
   private async testServer(): Promise<void> {
-    const url = this.filledServer();
+    const url = normalizeServerUrl(this.filledServer());
     if (url === '') {
       this.probeText = '请先填地址';
       return;
@@ -87,14 +101,16 @@ struct LoginPage {
     }
     this.busy = true;
     try {
-      const url = this.filledServer();
+      const url = normalizeServerUrl(this.filledServer());
       if (url === '') {
         this.errorText = '请填写服务端地址';
         return;
       }
-      // 登录前把地址落库（作为候选列表首项），再用它选路
-      await ServerConfig.get().setServers([url], url);
-      const chosen: string = await ServerRouter.choose([url]);
+      // 登录前把地址放到候选列表首位（保留已有备用地址），再按顺序选路
+      const candidates = this.mergedServers(url);
+      await ServerConfig.get().setServers(candidates, url);
+      ServerRouter.reset();
+      const chosen: string = await ServerRouter.choose(candidates);
       if (chosen === '') {
         this.errorText = '所有服务器地址都连不上';
         return;

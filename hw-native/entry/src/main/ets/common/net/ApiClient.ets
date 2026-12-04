@@ -16,6 +16,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 
 import { ApiError, ApiErrorKind } from './ApiError';
 import { ServerConfig } from './ServerConfig';
+import { ServerRouter, requestWithHardTimeout } from './ServerRouter';
 
 const CONNECT_TIMEOUT_MS = 4000;
 const READ_TIMEOUT_MS = 10000;
@@ -40,7 +41,6 @@ class RequestOptions {
 
 export class ApiClient {
   private static instance: ApiClient | null = null;
-  private client: http.HttpRequest | null = null;
 
   static get(): ApiClient {
     if (ApiClient.instance === null) {
@@ -49,17 +49,63 @@ export class ApiClient {
     return ApiClient.instance;
   }
 
-  private ensureClient(): http.HttpRequest {
-    if (this.client === null) {
-      this.client = http.createHttp();
+  /** 请求并反序列化成 T（内置多服务端自动选路与故障切换） */
+  async request<T>(path: string, options: RequestOptions): Promise<T> {
+    // 绝对地址直接发，不参与多服务端路由
+    if (path.startsWith('http://') || path.startsWith('https://')) {
+      return await this.sendOnce<T>(path, options);
     }
-    return this.client;
+
+    // 离线冷却期快速失败（健康检查例外，确保能恢复）
+    if (ServerRouter.isCoolingDown && !path.includes('/api/health')) {
+      throw new ApiError('network', '当前处于离线状态，稍后重试', 0, 'OFFLINE_COOLDOWN');
+    }
+
+    let currentUrl = await ServerRouter.ensureServer();
+    if (currentUrl === '') {
+      if (ServerConfig.get().allServers.length === 0) {
+        throw new ApiError('client', '未配置服务端地址');
+      }
+      throw new ApiError('network', '所有服务端地址均无法连接', 0, 'NO_SERVER');
+    }
+
+    const tried: string[] = [];
+    const maxAttempts = Math.max(1, ServerConfig.get().allServers.length);
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      tried.push(currentUrl);
+      try {
+        const result = await this.sendOnce<T>(`${currentUrl}${path}`, options);
+        ServerRouter.markOnline(currentUrl);
+        return result;
+      } catch (e) {
+        const err = e as ApiError;
+        const isGatewayDown = options.method === 'GET'
+          && (err.status === 502 || err.status === 503 || err.status === 504);
+
+        // 4xx / 401 / 403 / 业务 500：服务端确实活着，直接抛给上层，绝不切换重试
+        if (err.kind !== 'network' && !isGatewayDown) {
+          if (err.status > 0) {
+            ServerRouter.markOnline(currentUrl);
+          }
+          throw err;
+        }
+
+        // 网络层失败（或 GET 遇到反代 502/503/504）：自动切到其余可用候选并重试
+        const fallback = await ServerRouter.failover(currentUrl, tried);
+        if (fallback === '' || tried.includes(fallback)) {
+          throw err;
+        }
+        currentUrl = fallback;
+      }
+    }
+
+    ServerRouter.markOffline();
+    throw new ApiError('network', '所有服务端地址均无法连接', 0, 'NO_SERVER');
   }
 
-  /** 请求并反序列化成 T */
-  async request<T>(path: string, options: RequestOptions): Promise<T> {
+  /** 向单个具体 URL 发起一次 HTTP 请求（每次创建独立 HttpRequest + JS 硬超时兜底） */
+  private async sendOnce<T>(url: string, options: RequestOptions): Promise<T> {
     const cfg = ServerConfig.get();
-    const url = path.startsWith('http') ? path : `${cfg.baseUrl}${path}`;
 
     // Content-Type 只在**真的有 body** 时发。
     // 之前无条件带 application/json，DELETE（如删流水）没 body 时服务端 Fastify 会直接
@@ -85,12 +131,23 @@ export class ApiClient {
       reqOptions.extraData = options.body;
     }
 
+    const hardTimeoutMs = CONNECT_TIMEOUT_MS + options.readTimeoutMs + 1000;
+    const client = http.createHttp();
     let response: http.HttpResponse;
     try {
-      response = await this.ensureClient().request(url, reqOptions);
+      response = await requestWithHardTimeout(client, url, reqOptions, hardTimeoutMs);
     } catch (e) {
       const err = e as BusinessError;
+      if ((e as Error).message === 'HARD_TIMEOUT') {
+        throw new ApiError('network', '连接服务端超时', 0, 'TIMEOUT');
+      }
       throw new ApiError('network', `连不上服务端（${err.code ?? '未知'}）`, 0, String(err.code ?? ''));
+    } finally {
+      try {
+        client.destroy();
+      } catch (e) {
+        // 已超时销毁时忽略二次销毁异常
+      }
     }
 
     const status = response.responseCode as number;

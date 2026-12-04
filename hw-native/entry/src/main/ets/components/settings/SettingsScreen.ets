@@ -23,7 +23,7 @@ import { fieldBgOf, fieldBorderWOf, fieldTextColor, fieldHintColor } from '../..
 import { CatIconView } from '../../common/ui/CatIconView';
 import { PayIconView } from '../../common/ui/PayIconView';
 import { categoryColorOf, categoryPalette } from '../../common/ui/CategoryIcon';
-import { ServerConfig } from '../../common/net/ServerConfig';
+import { ServerConfig, normalizeServerUrl } from '../../common/net/ServerConfig';
 import { AuthStore, SESSION_EXPIRED_KEY } from '../../common/auth/AuthStore';
 import { Db } from '../../common/store/Db';
 import { DictionaryDao } from '../../common/store/DictionaryDao';
@@ -174,6 +174,7 @@ export struct SettingsScreen {
   @State srvProbe: string[] = [];
   @State srvMsg: string = '';
   @State srvActive: string = '';
+  @State srvBusy: boolean = false;
   /** 会话失效（令牌被服务端拒了）：只在设置页显示一行小字 */
   @StorageLink(SESSION_EXPIRED_KEY) sessionExpired: boolean = false;
   @State editingCategoryId: string = '';
@@ -256,6 +257,7 @@ export struct SettingsScreen {
           this.errorText = err.message;
         }
       }
+      this.srvActive = ServerRouter.current;
     } catch (e) {
       const err = e as ApiError;
       this.errorText = err.message;
@@ -836,43 +838,91 @@ export struct SettingsScreen {
 
   /** 逐槽探活 */
   private async testServers(): Promise<void> {
-    const states: string[] = [];
-    let okCount = 0;
-    this.commitSrvDraft();
-    for (let i = 0; i < this.srvList.length; i++) {
-      const url = this.srvList[i].trim();
-      if (url === '') {
-        states.push('');
-        continue;
-      }
-      try {
-        const r: ProbeResult = await ServerRouter.probe(url);
-        states.push(r.ok ? 'ok' : 'bad');
-        if (r.ok) {
-          okCount += 1;
-        }
-      } catch (e) {
-        states.push('bad');
-      }
+    if (this.srvBusy) {
+      return;
     }
-    this.srvProbe = states;
-    this.srvMsg = okCount > 0 ? `${okCount} 个地址可用` : '所有地址都连不上';
+    this.srvBusy = true;
+    try {
+      const states: string[] = [];
+      let okCount = 0;
+      this.commitSrvDraft();
+      this.srvMsg = '正在测试…';
+      for (let i = 0; i < this.srvList.length; i++) {
+        const url = this.srvList[i].trim();
+        if (url === '') {
+          states.push('');
+          continue;
+        }
+        try {
+          const r: ProbeResult = await ServerRouter.probe(url);
+          states.push(r.ok ? 'ok' : 'bad');
+          if (r.ok) {
+            okCount += 1;
+          }
+        } catch (e) {
+          states.push('bad');
+        }
+      }
+      this.srvProbe = states;
+      this.srvMsg = okCount > 0 ? `${okCount} 个地址可用` : '所有地址都连不上';
+    } finally {
+      this.srvBusy = false;
+    }
   }
 
-  /** 保存三个槽（去空，第一个作为生效地址） */
+  /** 保存候选列表并按顺序选出当前可用地址 */
   private async saveServers(): Promise<void> {
+    if (this.srvBusy) {
+      return;
+    }
     this.commitSrvDraft();
-    const next = this.srvFilled();
-    if (next.length === 0) {
+    const raw = this.srvFilled();
+    if (raw.length === 0) {
       this.srvMsg = '至少填一个地址';
       return;
     }
-    // 与 suenmusic 的模型一致：候选列表指向**同一套后端**（同 DB / 同 JWT），
-    // 换路径不需要重新登录，所以这里只落库，不清 token。
-    // 生效地址由 ServerRouter 按顺序探活自己选，用户不用手点「设为生效」。
-    await ServerConfig.get().setServers(next, next[0]);
-    this.srvActive = ServerConfig.get().baseUrl;
-    this.srvMsg = '已保存';
+    this.srvBusy = true;
+    try {
+      // 与 suenmusic 的模型一致：候选列表指向**同一套后端**（同 DB / 同 JWT），
+      // 换路径不需要重新登录，所以这里只落库，不清 token。
+      await ServerConfig.get().setServers(raw, raw[0]);
+      const saved = ServerConfig.get().allServers.slice();
+      this.srvList = saved;
+      this.srvActive = ServerConfig.get().baseUrl;
+      this.srvProbe = [];
+      for (let i = 0; i < saved.length; i++) {
+        this.srvProbe.push('');
+      }
+      // 清掉旧选路缓存与冷却，立即按新列表顺序探活，把「生效」标签切到实际可达的地址
+      ServerRouter.reset();
+      this.srvMsg = '已保存，正在选路…';
+      const chosen: string = await ServerRouter.choose(saved);
+      if (chosen !== '') {
+        this.srvActive = chosen;
+        const probes: string[] = [];
+        let hit = false;
+        for (let i = 0; i < saved.length; i++) {
+          if (saved[i] === chosen) {
+            probes.push('ok');
+            hit = true;
+          } else {
+            probes.push(hit ? '' : 'bad');
+          }
+        }
+        this.srvProbe = probes;
+        this.srvMsg = chosen === saved[0] ? '已保存' : '已保存，已自动切至可用地址';
+      } else {
+        this.srvActive = ServerConfig.get().baseUrl;
+        const probes: string[] = [];
+        for (let i = 0; i < saved.length; i++) {
+          probes.push('bad');
+        }
+        this.srvProbe = probes;
+        this.srvMsg = '已保存（当前均不可达，联网后自动切换）';
+      }
+    } finally {
+      this.srvBusy = false;
+    }
   }
 
   /** 服务器地址单槽（连通点 + 输入框） */
@@ -901,7 +951,7 @@ export struct SettingsScreen {
           // 只写草稿：写 @State 会让 TextInput 被重置、光标跳走
           this.srvDraft[$$.index] = v;
         })
-      if ($$.value.trim() !== '' && $$.value.trim() === this.srvActive) {
+      if (normalizeServerUrl($$.value) !== '' && normalizeServerUrl($$.value) === this.srvActive) {
         Text('生效')
           .fontSize(9)
           .fontColor(this.tok().accent)
@@ -2330,14 +2380,16 @@ export struct SettingsScreen {
           .height(30)
           .backgroundColor(this.tok().surface2)
           .fontColor(this.tok().ink2)
+          .enabled(!this.srvBusy)
           .onClick(() => {
             this.testServers();
           })
-        Button('保存')
+        Button(this.srvBusy ? '处理中…' : '保存')
           .fontSize(11)
           .height(30)
           .backgroundColor(this.tok().accent)
           .fontColor(this.tok().accentInk)
+          .enabled(!this.srvBusy)
           .onClick(() => {
             this.saveServers();
           })

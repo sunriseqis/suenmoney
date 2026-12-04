@@ -25,9 +25,10 @@ struct SuenMoneyApp: App {
     @State private var theme: ThemeManager
     @State private var auth: AuthStore
     @State private var network: NetworkMonitor
+    @Environment(\.scenePhase) private var scenePhase
 
     /// 构建标记：用于在设备日志里确认装的是哪一版
-    static let clientBuild = "2026-10-29.1-ios"
+    static let clientBuild = "2026-12-04.1-ios"
 
     init() {
         // 1) 本地库
@@ -66,6 +67,15 @@ struct SuenMoneyApp: App {
                     if auth.isAuthenticated {
                         await auth.refreshMe()
                         _ = await SyncEngine.shared.syncNow()
+                    }
+                }
+                .onChange(of: scenePhase) { _, next in
+                    if next == .active {
+                        // 回到前台立即解除离线冷却，并补一次同步（与鸿蒙 onForeground 对齐）
+                        ServerRouter.clearCooldown()
+                        if auth.isAuthenticated {
+                            Task { _ = await SyncEngine.shared.syncNow() }
+                        }
                     }
                 }
         }

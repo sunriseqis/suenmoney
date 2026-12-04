@@ -20,17 +20,37 @@ import Security
 /// 首次装包应当是**空**的，地址由用户自己填。
 public let defaultServer = ""
 
+/// 规范化服务端地址：去首尾空白与末尾斜杠（避免拼出 `//api/health`）
+public func normalizeServerUrl(_ raw: String) -> String {
+    var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    while s.hasSuffix("/") {
+        s.removeLast()
+    }
+    return s
+}
+
+private func normalizeServerList(_ list: [String]) -> [String] {
+    var out: [String] = []
+    for item in list {
+        let clean = normalizeServerUrl(item)
+        if !clean.isEmpty && !out.contains(clean) {
+            out.append(clean)
+        }
+    }
+    return out
+}
+
 private let keyToken = "suenmoney:token"
 private let keyServers = "suenmoney:servers"
 private let keyActive = "suenmoney:active-server"
 private let keychainService = "com.suenmoney.app"
 
-/// `@unchecked Sendable`：`ApiClient` 在任意线程读 `authToken` / `baseUrl`，
-/// 写只发生在登录与设置页（主线程）。字段都是 String/[String] 的值拷贝，
-/// 读到的要么是旧值要么是新值，不会读到半个状态 —— 故可安全标记。
+/// `@unchecked Sendable`：所有可变状态由 `lock` 保护，`ApiClient` / `ServerRouter`
+/// 在任意并发任务中读写 `authToken` / `baseUrl` / `allServers` 都不会产生数据竞争。
 public final class ServerConfig: @unchecked Sendable {
     public static let shared = ServerConfig()
 
+    private let lock = NSLock()
     private var token: String = ""
     private var servers: [String] = []
     private var active: String = ""
@@ -39,43 +59,93 @@ public final class ServerConfig: @unchecked Sendable {
 
     /// 启动时读一次（App.init 里调用）
     public func load() {
-        token = Keychain.read(key: keyToken) ?? ""
+        let loadedToken = Keychain.read(key: keyToken) ?? ""
+        var loadedServers: [String] = []
         if let raw = UserDefaults.standard.string(forKey: keyServers),
            let data = raw.data(using: .utf8),
-           let parsed = try? JSONDecoder().decode([String].self, from: data),
-           !parsed.isEmpty {
-            servers = parsed
+           let parsed = try? JSONDecoder().decode([String].self, from: data) {
+            loadedServers = normalizeServerList(parsed)
         }
-        let savedActive = UserDefaults.standard.string(forKey: keyActive) ?? ""
+        let savedActive = normalizeServerUrl(UserDefaults.standard.string(forKey: keyActive) ?? "")
         // 没存过生效地址：取候选首项；候选也是空（首次装包）→ 保持空，让登录页显示占位符
-        active = savedActive.isEmpty ? (servers.first ?? "") : savedActive
+        let loadedActive = savedActive.isEmpty ? (loadedServers.first ?? "") : savedActive
+
+        lock.lock()
+        token = loadedToken
+        servers = loadedServers
+        active = loadedActive
+        lock.unlock()
+
         #if DEBUG
-        print("[ServerConfig] load: tokenLen=\(token.count) servers=\(servers.count) active=\(active)")
+        print("[ServerConfig] load: tokenLen=\(loadedToken.count) servers=\(loadedServers.count) active=\(loadedActive)")
         #endif
     }
 
-    public var authToken: String { token }
-    public var baseUrl: String { active }
-    public var allServers: [String] { servers }
+    public var authToken: String {
+        lock.lock(); defer { lock.unlock() }
+        return token
+    }
+
+    public var baseUrl: String {
+        lock.lock(); defer { lock.unlock() }
+        return active
+    }
+
+    public var allServers: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return servers
+    }
 
     public func saveToken(_ value: String) {
+        lock.lock()
         token = value
+        lock.unlock()
         Keychain.write(key: keyToken, value: value)
     }
 
     public func clearToken() {
+        lock.lock()
         token = ""
+        lock.unlock()
         Keychain.delete(key: keyToken)
     }
 
     public func setServers(_ list: [String], active chosen: String) {
-        servers = list
-        active = chosen
-        if let data = try? JSONEncoder().encode(list),
+        let cleaned = normalizeServerList(list)
+        let cleanActive = normalizeServerUrl(chosen)
+        let resolvedActive = (!cleanActive.isEmpty && (cleaned.isEmpty || cleaned.contains(cleanActive)))
+            ? cleanActive
+            : (cleaned.first ?? "")
+
+        lock.lock()
+        servers = cleaned
+        active = resolvedActive
+        lock.unlock()
+
+        if let data = try? JSONEncoder().encode(cleaned),
            let raw = String(data: data, encoding: .utf8) {
             UserDefaults.standard.set(raw, forKey: keyServers)
         }
-        UserDefaults.standard.set(chosen, forKey: keyActive)
+        UserDefaults.standard.set(resolvedActive, forKey: keyActive)
+    }
+
+    /// 仅更新当前生效地址，不改动候选列表顺序。
+    /// ⚠ 自动选路 / 故障切换必须调它而不是 `setServers` —— 后者会覆盖整个候选列表，
+    ///   把暂时不可达的高优先级地址（如在家用的内网地址）永久删掉。
+    public func setActive(_ chosen: String) {
+        let clean = normalizeServerUrl(chosen)
+        guard !clean.isEmpty else { return }
+
+        lock.lock()
+        let unchanged = (active == clean)
+        if !unchanged {
+            active = clean
+        }
+        lock.unlock()
+
+        if !unchanged {
+            UserDefaults.standard.set(clean, forKey: keyActive)
+        }
     }
 }
 

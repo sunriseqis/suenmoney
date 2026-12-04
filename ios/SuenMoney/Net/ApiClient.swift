@@ -61,7 +61,9 @@ public final class ApiClient: Sendable {
     private init() {
         let cfg = URLSessionConfiguration.default
         cfg.timeoutIntervalForRequest = 4
-        cfg.timeoutIntervalForResource = 10
+        // 放宽到 30s：syncPush 的 readTimeout 是 20s，之前设 10s 会提前掐断批量同步；
+        // 探活快失败走 ServerRouter 的 4s 专用 session。
+        cfg.timeoutIntervalForResource = 30
         // 默认就是 false，显式写出来是为了表明意图：**不要在无网时挂起等待** ——
         // 挂起会让请求卡到超时才失败，而我们要的是「立刻失败 → 进离线模式」。
         // Linux 的 FoundationNetworking 把该属性实现为只读，故加条件编译（不影响 iOS）。
@@ -91,11 +93,63 @@ public final class ApiClient: Sendable {
         _ = try await rawRequest(path, options)
     }
 
-    /// 底层：只负责拿 Data，错误分类在这里做
+    /// 底层：负责多服务端自动选路、故障切换与错误分类
     private func rawRequest(_ path: String, _ options: RequestOptions) async throws -> Data {
-        let base = path.hasPrefix("http") ? path : "\(ServerConfig.shared.baseUrl)\(path)"
-        guard let url = URL(string: base) else {
-            throw ApiError(.client, "地址不合法：\(base)")
+        // 绝对地址直接发，不参与多服务端路由
+        if path.hasPrefix("http://") || path.hasPrefix("https://") {
+            return try await sendOnce(path, options)
+        }
+
+        // 离线冷却期快速失败（健康检查例外，确保能恢复）
+        if ServerRouter.isCoolingDown && !path.contains("/api/health") {
+            throw ApiError(.network, "当前处于离线状态，稍后重试", status: 0, code: "OFFLINE_COOLDOWN")
+        }
+
+        var currentUrl = await ServerRouter.ensureServer()
+        if currentUrl.isEmpty {
+            if ServerConfig.shared.allServers.isEmpty {
+                throw ApiError(.client, "未配置服务端地址")
+            }
+            throw ApiError(.network, "所有服务端地址均无法连接", status: 0, code: "NO_SERVER")
+        }
+
+        var tried: [String] = []
+        let maxAttempts = max(1, ServerConfig.shared.allServers.count)
+        for _ in 0..<maxAttempts {
+            tried.append(currentUrl)
+            do {
+                let data = try await sendOnce("\(currentUrl)\(path)", options)
+                ServerRouter.markOnline(currentUrl)
+                return data
+            } catch let err as ApiError {
+                let isGatewayDown = options.method == .get
+                    && (err.status == 502 || err.status == 503 || err.status == 504)
+
+                // 4xx / 401 / 403 / 业务 500：服务端确实活着，直接抛给上层，绝不切换重试
+                if err.kind != .network && !isGatewayDown {
+                    if err.status > 0 {
+                        ServerRouter.markOnline(currentUrl)
+                    }
+                    throw err
+                }
+
+                // 网络层失败（或 GET 遇到反代 502/503/504）：自动切到其余可用候选并重试
+                let fallback = await ServerRouter.failover(from: currentUrl, excluding: tried)
+                if fallback.isEmpty || tried.contains(fallback) {
+                    throw err
+                }
+                currentUrl = fallback
+            }
+        }
+
+        ServerRouter.markOffline()
+        throw ApiError(.network, "所有服务端地址均无法连接", status: 0, code: "NO_SERVER")
+    }
+
+    /// 向单个具体 URL 发起一次 HTTP 请求
+    private func sendOnce(_ fullUrl: String, _ options: RequestOptions) async throws -> Data {
+        guard let url = URL(string: fullUrl) else {
+            throw ApiError(.client, "地址不合法：\(fullUrl)")
         }
 
         var req = URLRequest(url: url)

@@ -21,6 +21,7 @@ import { PlanDao } from '../../common/store/PlanDao';
 import { ReportCache, reportWithCache } from '../../common/store/ReportCache';
 import { Outbox, OutboxEntry } from '../../common/sync/Outbox';
 import { DATA_VERSION_KEY, SyncEngine, SyncReport } from '../../common/sync/SyncEngine';
+import { ServerRouter } from '../../common/net/ServerRouter';
 import { CachedCategory, DictionaryDao } from '../../common/store/DictionaryDao';
 import { THEME_STORAGE_KEY, ThemeManager } from '../../common/theme/ThemeManager';
 import { cardShadow, fontBodyOf, fontDisplayOf, fontMonoOf, mixHex, parseShadow, radiusOf, fieldTextColor, fieldHintColor } from '../../common/ui/UiStyle';
@@ -147,6 +148,8 @@ export struct LedgerScreen {
     }
     this.syncing = true;
     try {
+      // 用户主动点击同步：立即解除离线冷却，确保能立刻重新探活选路
+      ServerRouter.prepareManualRetry();
       // 有死信先清零重投：用户点「重试」的语义就是「再试一次」
       if (this.deadCount > 0) {
         await Outbox.retryDeadLetters();

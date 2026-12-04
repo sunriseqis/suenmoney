@@ -677,6 +677,7 @@ public struct DashboardScreen: View {
         if syncing { return }
         syncing = true
         defer { syncing = false }
+        ServerRouter.prepareManualRetry()
         let report = await SyncEngine.shared.syncNow()
         if report.skipped {
             // 后台正有一轮在跑：不是失败，别误报「连不上」

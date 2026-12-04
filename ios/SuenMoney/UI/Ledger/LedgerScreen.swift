@@ -943,6 +943,7 @@ public struct LedgerScreen: View {
         if syncing { return }
         syncing = true
         defer { syncing = false }
+        ServerRouter.prepareManualRetry()
         // 有死信先清零重投：用户点「重试」的语义就是「再试一次」
         if deadCount > 0 { try? Outbox.retryDeadLetters() }
         let report = await SyncEngine.shared.syncNow()

@@ -16,6 +16,7 @@ import { reportWithCache } from '../../common/store/ReportCache';
 import { PlanDao } from '../../common/store/PlanDao';
 import { ExpenseDao } from '../../common/store/ExpenseDao';
 import { DATA_VERSION_KEY } from '../../common/sync/SyncEngine';
+import { ServerRouter } from '../../common/net/ServerRouter';
 import { PlanActions } from '../../common/store/PlanActions';
 import { LengthMetrics } from '@kit.ArkUI';
 import { THEME_STORAGE_KEY, ThemeManager } from '../../common/theme/ThemeManager';
@@ -525,6 +526,7 @@ export struct DashboardScreen {
     }
     this.syncing = true;
     try {
+      ServerRouter.prepareManualRetry();
       const report = await SyncEngine.syncNow();
       if (report.skipped) {
         // 后台正有一轮在跑：不是失败，别误报「连不上」

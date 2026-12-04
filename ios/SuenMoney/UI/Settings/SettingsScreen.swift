@@ -87,6 +87,7 @@ public struct SettingsScreen: View {
     @State private var srvProbe: [String] = []
     @State private var srvMsg: String = ""
     @State private var srvActive: String = ""
+    @State private var srvBusy: Bool = false
     @State private var newServer: String = ""
 
     // 改密码
@@ -247,7 +248,9 @@ public struct SettingsScreen: View {
              离线时这块报「离线：设置项需要联网」，不影响记账与查看流水。
              */
             plans = try await Api.plans().plans
+            srvActive = ServerRouter.current
         } catch let err as ApiError {
+            srvActive = ServerRouter.current
             reportError(err.kind == .network ? "离线：设置项需要联网" : err.message)
         } catch {
             reportError("加载失败")
@@ -1146,7 +1149,7 @@ public struct SettingsScreen: View {
                                             lineWidth: fieldBorderWOf(tokens.borderW, isCyber))
                             )
 
-                            if url == srvActive {
+                            if !srvActive.isEmpty && normalizeServerUrl(url) == srvActive {
                                 Text("生效")
                                     .font(.system(size: 9))
                                     .foregroundStyle(Color(css: tokens.accent))
@@ -1203,10 +1206,11 @@ public struct SettingsScreen: View {
                             .clipShape(RoundedRectangle(cornerRadius: radiusOf(tokens, isCyber, tokens.rSm)))
                     }
                     .buttonStyle(.plain)
+                    .disabled(srvBusy)
                     Button {
-                        saveServers()
+                        Task { await saveServers() }
                     } label: {
-                        Text("保存")
+                        Text(srvBusy ? "处理中…" : "保存")
                             .font(.system(size: 11))
                             .foregroundStyle(Color(css: tokens.accentInk))
                             .frame(height: 30)
@@ -1215,6 +1219,7 @@ public struct SettingsScreen: View {
                             .clipShape(RoundedRectangle(cornerRadius: radiusOf(tokens, isCyber, tokens.rSm)))
                     }
                     .buttonStyle(.plain)
+                    .disabled(srvBusy)
                 }
 
             }
@@ -1232,10 +1237,14 @@ public struct SettingsScreen: View {
 
     /// 逐条探活（鸿蒙 testServers）
     private func testServers() async {
+        guard !srvBusy else { return }
+        srvBusy = true
+        defer { srvBusy = false }
+        srvMsg = "正在测试…"
         var results = [String](repeating: "", count: srvList.count)
         var okCount = 0
         for (i, url) in srvList.enumerated() {
-            let trimmed = url.trimmingCharacters(in: .whitespaces)
+            let trimmed = normalizeServerUrl(url)
             if trimmed.isEmpty { continue }
             let r = await ServerRouter.probe(trimmed)
             results[i] = r.ok ? "可用 \(r.latencyMs)ms" : "连不上"
@@ -1246,18 +1255,44 @@ public struct SettingsScreen: View {
         srvMsg = okCount > 0 ? "\(okCount) 个地址可用" : "所有地址都连不上"
     }
 
-    /// 显式保存（鸿蒙 saveServers）：至少一个地址，按顺序探活选第一个可用的生效
-    private func saveServers() {
-        let cleaned = srvList.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    /// 显式保存（鸿蒙 saveServers）：至少一个地址，保存后按顺序探活把「生效」切到可用地址
+    private func saveServers() async {
+        guard !srvBusy else { return }
+        let cleaned = srvList.map { normalizeServerUrl($0) }.filter { !$0.isEmpty }
         guard !cleaned.isEmpty else {
             srvMsg = "至少填一个地址"
             return
         }
-        srvList = cleaned
-        // 鸿蒙保存**不强制探活**：第一个地址即生效，探活是「测试」按钮的事
-        srvActive = cleaned[0]
+        srvBusy = true
+        defer { srvBusy = false }
         ServerConfig.shared.setServers(cleaned, active: cleaned[0])
-        srvMsg = "已保存"
+        let saved = ServerConfig.shared.allServers
+        srvList = saved
+        srvActive = ServerConfig.shared.baseUrl
+        srvProbe = [String](repeating: "", count: saved.count)
+
+        ServerRouter.reset()
+        srvMsg = "已保存，正在选路…"
+        let chosen = await ServerRouter.choose(saved)
+        if !chosen.isEmpty {
+            srvActive = chosen
+            var probes = [String](repeating: "", count: saved.count)
+            var hit = false
+            for (i, url) in saved.enumerated() {
+                if url == chosen {
+                    probes[i] = "可用"
+                    hit = true
+                } else {
+                    probes[i] = hit ? "" : "连不上"
+                }
+            }
+            srvProbe = probes
+            srvMsg = chosen == saved.first ? "已保存" : "已保存，已自动切至可用地址"
+        } else {
+            srvActive = ServerConfig.shared.baseUrl
+            srvProbe = [String](repeating: "连不上", count: saved.count)
+            srvMsg = "已保存（当前均不可达，联网后自动切换）"
+        }
     }
 
     private func persistServers() {

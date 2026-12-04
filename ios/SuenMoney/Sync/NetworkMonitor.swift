@@ -25,8 +25,16 @@ public final class NetworkMonitor {
     private let monitor = NWPathMonitor()
     private let queue = DispatchQueue(label: "com.suenmoney.network")
     private var started = false
+    private var lastInterface: String?
 
     private init() {}
+
+    private static func interfaceKind(_ path: NWPath) -> String {
+        if path.usesInterfaceType(.wifi) { return "wifi" }
+        if path.usesInterfaceType(.cellular) { return "cellular" }
+        if path.usesInterfaceType(.wiredEthernet) { return "ethernet" }
+        return "other"
+    }
 
     public func start() {
         guard !started else { return }
@@ -34,12 +42,25 @@ public final class NetworkMonitor {
         monitor.pathUpdateHandler = { [weak self] path in
             guard let self else { return }
             let nowOnline = path.status == .satisfied
+            let iface = nowOnline ? Self.interfaceKind(path) : nil
             Task { @MainActor in
                 let wasOnline = self.isOnline
+                let prevInterface = self.lastInterface
                 self.isOnline = nowOnline
-                // 从「无网」变「有网」：补一次推送
-                if nowOnline && !wasOnline {
-                    _ = await SyncEngine.shared.syncNow()
+                self.lastInterface = iface
+
+                if !nowOnline {
+                    ServerRouter.reset()
+                    return
+                }
+
+                // 从「无网」变「有网」，或 Wi-Fi ↔ 蜂窝网络切换：重置选路并补一次同步
+                let switched = (prevInterface != nil && prevInterface != iface)
+                if !wasOnline || switched {
+                    ServerRouter.reset()
+                    if AuthStore.shared.isAuthenticated {
+                        _ = await SyncEngine.shared.syncNow()
+                    }
                 }
             }
         }

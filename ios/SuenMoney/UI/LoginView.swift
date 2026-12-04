@@ -257,14 +257,27 @@ public struct LoginView: View {
     // MARK: 动作
 
     private var filledServer: String {
-        serverUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        normalizeServerUrl(serverUrl)
+    }
+
+    /// 合并手填地址到候选列表首位（保留其余备用地址，不把设置页配好的多地址清空）
+    private func mergedServers(primary: String) -> [String] {
+        var merged = [primary]
+        for u in ServerConfig.shared.allServers {
+            let clean = normalizeServerUrl(u)
+            if !clean.isEmpty && !merged.contains(clean) {
+                merged.append(clean)
+            }
+        }
+        return merged
     }
 
     /// 保存这一个地址（登录前手填的地址，作为候选列表首项）
     private func saveServer() async {
         let url = filledServer
         guard !url.isEmpty else { return }
-        ServerConfig.shared.setServers([url], active: url)
+        ServerConfig.shared.setServers(mergedServers(primary: url), active: url)
+        ServerRouter.reset()
         probeText = "已保存"
     }
 
@@ -295,9 +308,11 @@ public struct LoginView: View {
         busy = true
         defer { busy = false }
 
-        // 登录前把地址落库（作为候选列表首项），再用它选路
-        ServerConfig.shared.setServers([url], active: url)
-        let chosen = await ServerRouter.choose([url])
+        // 登录前把地址放到候选列表首位（保留已有备用地址），再按顺序选路
+        let candidates = mergedServers(primary: url)
+        ServerConfig.shared.setServers(candidates, active: url)
+        ServerRouter.reset()
+        let chosen = await ServerRouter.choose(candidates)
         guard !chosen.isEmpty else {
             errorText = "所有服务器地址都连不上"
             return

@@ -23,6 +23,22 @@ const KEY_ACTIVE = 'suenmoney:active-server';
  */
 export const DEFAULT_SERVER = '';
 
+/** 规范化服务端地址：去首尾空白与末尾斜杠（避免拼出 `//api/health`） */
+export function normalizeServerUrl(raw: string): string {
+  return raw.trim().replace(/\/+$/, '');
+}
+
+function normalizeServerList(list: string[]): string[] {
+  const out: string[] = [];
+  for (const item of list) {
+    const clean = normalizeServerUrl(item);
+    if (clean !== '' && !out.includes(clean)) {
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
 export class ServerConfig {
   private static instance: ServerConfig | null = null;
   private store: preferences.Preferences | null = null;
@@ -44,11 +60,9 @@ export class ServerConfig {
       const rawServers = this.store.getSync(KEY_SERVERS, '') as string;
       if (rawServers !== '') {
         const parsed = JSON.parse(rawServers) as string[];
-        if (parsed.length > 0) {
-          this.servers = parsed;
-        }
+        this.servers = normalizeServerList(parsed);
       }
-      const savedActive = this.store.getSync(KEY_ACTIVE, '') as string;
+      const savedActive = normalizeServerUrl(this.store.getSync(KEY_ACTIVE, '') as string);
       // 没存过生效地址：取候选首项；候选也是空（首次装包）→ 保持空，让登录页显示占位符
       this.active = savedActive !== '' ? savedActive : (this.servers.length > 0 ? this.servers[0] : '');
     } catch (e) {
@@ -81,10 +95,28 @@ export class ServerConfig {
   }
 
   async setServers(servers: string[], active: string): Promise<void> {
-    this.servers = servers;
-    this.active = active;
-    await this.persist(KEY_SERVERS, JSON.stringify(servers));
-    await this.persist(KEY_ACTIVE, active);
+    const cleaned = normalizeServerList(servers);
+    const cleanActive = normalizeServerUrl(active);
+    this.servers = cleaned;
+    this.active = cleanActive !== '' && (cleaned.length === 0 || cleaned.includes(cleanActive))
+      ? cleanActive
+      : (cleaned.length > 0 ? cleaned[0] : '');
+    await this.persist(KEY_SERVERS, JSON.stringify(this.servers));
+    await this.persist(KEY_ACTIVE, this.active);
+  }
+
+  /**
+   * 仅更新当前生效地址，不改动候选列表顺序。
+   * ⚠ 自动选路 / 故障切换必须调它而不是 `setServers` —— 后者会覆盖整个候选列表，
+   *   把暂时不可达的高优先级地址（如在家用的内网地址）永久删掉。
+   */
+  async setActive(active: string): Promise<void> {
+    const clean = normalizeServerUrl(active);
+    if (clean === '' || clean === this.active) {
+      return;
+    }
+    this.active = clean;
+    await this.persist(KEY_ACTIVE, clean);
   }
 
   private async persist(key: string, value: string): Promise<void> {
