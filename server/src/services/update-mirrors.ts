@@ -118,12 +118,16 @@ const DEFAULT_MIRROR_HOSTS: readonly string[] = [
 const PROBE_BYTES = 256 * 1024;
 /** 单个镜像探活超时 */
 const PROBE_TIMEOUT_MS = 4_000;
-/** 探活并发：太大互相挤带宽，测出来的数不可比 */
+/** 探活并发：10 路并发，按波次探活避免互相挤带宽 */
 const PROBE_CONCURRENCY = 10;
-/** 二阶段精测：取粗筛前几名、用更大样本顺序复测，排序才可信 */
-const REFINE_TOP = 4;
+/** 快速择优：达到该数量可用镜像（或单条达到 FAST_ENOUGH_KBPS）后提前结束探活 */
+const FAST_STOP_USABLE = 3;
+const FAST_ENOUGH_KBPS = 800;
+const FAST_MAX_PROBED = 20;
+/** 二阶段精测：仅在粗筛最快节点不够快时对前几名顺序复测 */
+const REFINE_TOP = 3;
 const REFINE_BYTES = 1024 * 1024;
-const REFINE_TIMEOUT_MS = 20_000;
+const REFINE_TIMEOUT_MS = 12_000;
 /** 择优结果缓存时长（同一资产重复刷新时不重复探活） */
 const RANK_TTL_MS = 10 * 60_000;
 
@@ -238,6 +242,41 @@ export async function probeMirrors(
 }
 
 const rankCache = new Map<string, { at: number; list: MirrorProbe[] }>();
+let lastRanked: string[] = [];
+
+/** 最近一次择优结果（同步读，可能为空） */
+export function lastRankedPrefixes(): string[] {
+  return lastRanked;
+}
+
+/**
+ * 实测支持代理 `api.github.com` JSON 接口的加速镜像（大部分下载镜像只放行 github.com 资产文件，
+ * 对 api.github.com 会回 403/HTML）。把可用 API 镜像排在最前，并发竞速时能 1 秒内出结果。
+ */
+const API_PREFERRED_MIRRORS: readonly string[] = [
+  'https://gh-proxy.com',
+  'https://ghproxy.icu',
+  'https://gh.catmak.name',
+  'https://cdn.gh-proxy.com',
+];
+
+/**
+ * GitHub **API** 的出口前缀候选顺序（直连 + 镜像并发竞速）。
+ * `''` 表示直连，绝不把 `'https://api.github.com'` 当成前缀返回（否则会双拼）。
+ */
+export function apiCandidates(
+  opts: { ranked?: readonly string[]; limit?: number } = {},
+): string[] {
+  const ordered: string[] = [DIRECT_PREFIX];
+  for (const p of opts.ranked ?? []) {
+    if (p && p !== 'https://api.github.com') ordered.push(p);
+  }
+  for (const p of API_PREFERRED_MIRRORS) ordered.push(p);
+  for (const p of mirrorCandidates().slice(1)) ordered.push(p);
+  const out: string[] = [];
+  for (const p of ordered) if (!out.includes(p)) out.push(p);
+  return out.slice(0, Math.max(2, opts.limit ?? 15));
+}
 
 /** 某个资产地址的镜像排序（10 分钟缓存，force 可强制重测） */
 export async function rankMirrorsFor(
@@ -246,23 +285,57 @@ export async function rankMirrorsFor(
 ): Promise<MirrorProbe[]> {
   const hit = rankCache.get(url);
   if (!opts.force && hit && Date.now() - hit.at < RANK_TTL_MS) return hit.list;
-  /**
-   * 两阶段择优：
-   *   ① 并发粗筛（512 KB / 10 并发）—— 只要挑出「活着且不慢」的那批，27 秒左右；
-   *   ② 对前 REFINE_TOP 名再**顺序**精测（2 MB）—— 顺序测不会互相抢带宽，样本更大，
-   *      排序才可信。用户要的是「取响应最快的那条」，粗筛的数字不足以做最终判定。
-   */
-  const coarse = await probeMirrors(url);
-  const heads = coarse.filter(x => x.ok).slice(0, REFINE_TOP);
-  const refined: MirrorProbe[] = [];
-  for (const h of heads) {
-    refined.push(await probeMirror(h.prefix, url, { bytes: REFINE_BYTES, timeoutMs: REFINE_TIMEOUT_MS }));
+
+  // 将「直连 + 最近择优成功的镜像」排在最前，按波次并发探活，够快就提前收手
+  const all = mirrorCandidates();
+  const prioritized: string[] = [DIRECT_PREFIX];
+  for (const p of lastRanked) {
+    if (!prioritized.includes(p)) prioritized.push(p);
   }
-  const headSet = new Set(heads.map(h => h.prefix));
-  const list = rankByProbe([...refined, ...coarse.filter(x => !headSet.has(x.prefix))]);
+  for (const p of all) {
+    if (!prioritized.includes(p)) prioritized.push(p);
+  }
+
+  const probed: MirrorProbe[] = [];
+  for (let i = 0; i < prioritized.length; i += PROBE_CONCURRENCY) {
+    const batch = prioritized.slice(i, i + PROBE_CONCURRENCY);
+    const results = await Promise.all(batch.map(p => probeMirror(p, url)));
+    probed.push(...results);
+
+    const okList = probed.filter(x => x.ok);
+    const hasFast = okList.some(x => x.kbps >= FAST_ENOUGH_KBPS);
+    if (hasFast || okList.length >= FAST_STOP_USABLE || (probed.length >= FAST_MAX_PROBED && okList.length > 0)) {
+      break;
+    }
+  }
+
+  const coarse = rankByProbe(probed);
+  const topOk = coarse.filter(x => x.ok);
+  let list: MirrorProbe[];
+  if (topOk.length > 1 && (topOk[0]?.kbps ?? 0) < FAST_ENOUGH_KBPS) {
+    const heads = topOk.slice(0, REFINE_TOP);
+    const refined: MirrorProbe[] = [];
+    for (const h of heads) {
+      refined.push(await probeMirror(h.prefix, url, { bytes: REFINE_BYTES, timeoutMs: REFINE_TIMEOUT_MS }));
+    }
+    const headSet = new Set(heads.map(h => h.prefix));
+    list = rankByProbe([...refined, ...coarse.filter(x => !headSet.has(x.prefix))]);
+  } else {
+    list = coarse;
+  }
+
+  // 把尚未探活的候选附在末尾作为兜底
+  const probedSet = new Set(list.map(x => x.prefix));
+  for (const p of prioritized) {
+    if (!probedSet.has(p)) {
+      list.push({ prefix: p, ok: false, ttfbMs: null, kbps: 0, bytes: 0, error: 'skipped' });
+    }
+  }
+
   rankCache.set(url, { at: Date.now(), list });
+  lastRanked = list.filter(x => x.ok && x.prefix).map(x => x.prefix).slice(0, 8);
   const usable = list.filter(x => x.ok).length;
-  log.info('镜像探活完成：' + usable + '/' + list.length + ' 可用，最快 ' + (list[0]?.prefix || '直连') + '（' + (list[0]?.kbps ?? 0) + ' KB/s）');
+  log.info('镜像探活完成：' + usable + '/' + probed.length + ' 可用，最快 ' + (list[0]?.prefix || '直连') + '（' + (list[0]?.kbps ?? 0) + ' KB/s）');
   return list;
 }
 

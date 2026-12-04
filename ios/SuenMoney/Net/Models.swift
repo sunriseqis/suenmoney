@@ -678,5 +678,7 @@ public struct UpdateCheckReply: Decodable {
     public let current: UpdateVersionRef
     public let latest: UpdateArtifact?
     public let downloadPath: String
-    public let downloadToken: String
+    public let downloadToken: String?
+    public let preparing: Bool?
+    public let latestVersion: String?
 }

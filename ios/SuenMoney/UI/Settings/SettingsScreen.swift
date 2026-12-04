@@ -1471,18 +1471,36 @@ public struct SettingsScreen: View {
                                 let info = Bundle.main.infoDictionary
                                 let vName = info?["CFBundleShortVersionString"] as? String ?? "0.0.0"
                                 let vCode = Int(info?["CFBundleVersion"] as? String ?? "0") ?? 0
-                                let r = try await Api.checkUpdate(platform: "ios", versionName: vName,
+                                var r = try await Api.checkUpdate(platform: "ios", versionName: vName,
                                                                   versionCode: vCode, force: true)
+                                if (!r.available || r.latest == nil) && r.preparing == true {
+                                    let verLabel = (r.latestVersion?.isEmpty == false) ? (r.latestVersion ?? "新版本") : "新版本"
+                                    for _ in 0..<3 {
+                                        updateMsg = "发现新版本 \(verLabel)，服务端正在准备安装包…"
+                                        try? await Task.sleep(nanoseconds: 3_000_000_000)
+                                        r = try await Api.checkUpdate(platform: "ios", versionName: vName,
+                                                                      versionCode: vCode, force: false)
+                                        if (r.available && r.latest != nil) || r.preparing != true {
+                                            break
+                                        }
+                                    }
+                                }
                                 if !r.available || r.latest == nil {
-                                    updateMsg = "已是最新版本（v\(vName)）"
+                                    if r.preparing == true {
+                                        let verLabel = (r.latestVersion?.isEmpty == false) ? (r.latestVersion ?? "新版本") : "新版本"
+                                        updateMsg = "发现新版本 \(verLabel)，服务端仍在后台下载，请稍后再点一次"
+                                    } else {
+                                        updateMsg = "已是最新版本（v\(vName)）"
+                                    }
                                 } else if let latest = r.latest {
                                     // 用 URLComponents 组 URL：query 值（token）里的 & / = 会被
                                     // 正确百分号编码，裸拼字符串会让含特殊字符的 token 截断参数。
-                                    if var comps = URLComponents(string: ServerConfig.shared.baseUrl) {
+                                    let base = ServerRouter.current.isEmpty ? ServerConfig.shared.baseUrl : ServerRouter.current
+                                    if var comps = URLComponents(string: base) {
                                         comps.path = r.downloadPath + "/" + latest.fileName
                                         comps.queryItems = [
                                             URLQueryItem(name: "platform", value: "ios"),
-                                            URLQueryItem(name: "token", value: r.downloadToken)
+                                            URLQueryItem(name: "token", value: r.downloadToken ?? "")
                                         ]
                                         if let u = comps.url {
                                             await UIApplication.shared.open(u)

@@ -29,6 +29,7 @@ import {
 import {
   cachedFilePath,
   checkServerUpdate,
+  preparingVersionFor,
   readCachedArtifact,
   refreshPlatform,
 } from '../services/github-update.ts';
@@ -47,6 +48,18 @@ function versionCode(value: unknown): number {
   const n = Number(value ?? 0);
   if (!Number.isInteger(n) || n < 0) throw badRequest('当前版本号格式不正确', 'invalid_version');
   return n;
+}
+
+function isNewerVersion(
+  candidateName: string,
+  currentName: string,
+  currentCode: number,
+  candidateCodeRaw = 0,
+): boolean {
+  const latestCode = candidateCodeRaw > 0 ? candidateCodeRaw : versionCodeOf(candidateName);
+  return latestCode > 0 && currentCode > 0
+    ? latestCode > currentCode
+    : compareVersionName(candidateName, currentName) > 0;
 }
 
 /** 平台参数。缺省按 harmony —— 我们的客户端都会显式传，缺省只防老客户端。 */
@@ -92,31 +105,35 @@ export async function updateRoutes(app: FastifyInstance): Promise<void> {
      * 任何情况下都不因「没有包 / 网络失败」返回 5xx：无包就 available=false。
      */
     if (force) {
-      void refreshPlatform(target, true).catch((err: unknown) => {
+      const refreshTask = refreshPlatform(target, true).catch((err: unknown) => {
         log.warn(`后台刷新更新产物失败（${target}）：${err instanceof Error ? err.message : String(err)}`);
+        return null;
       });
+      // 短等最多 4.5s：若已缓存或小包快速下载完成，首次点击即可直接拿到 available=true；
+      // 超时未完则在后台继续下，并把 preparing=true 回传给客户端提示轮询/稍后再试。
+      await Promise.race([
+        refreshTask,
+        new Promise<void>((resolve) => setTimeout(resolve, 4_500)),
+      ]);
     }
 
     const artifact = readCachedArtifact(target);
+    const preparingVer = preparingVersionFor(target);
+    const preparingNewer = preparingVer !== null && isNewerVersion(preparingVer, currentName, currentCode);
     const base = {
       current: { versionName: currentName, versionCode: currentCode },
       downloadPath: '/api/update/download',
       // 只给已登录用户签发下载令牌；匿名只回「有无新版」
       downloadToken: isAuthenticated ? signUpdateToken(target) : null,
+      preparing: preparingNewer,
+      latestVersion: preparingNewer ? preparingVer : (artifact?.versionName ?? null),
     };
 
     if (artifact === null) {
       return { available: false, latest: null, ...base };
     }
 
-    // 比对**单一轴**：versionCode。latest 的 code 由 versionName 推导（上游恒 0）；
-    // 兜底：任一侧拿不到 code（越界 / 老客户端上报 0）才退回按版本名比较。
-    const latestCode = artifact.versionCode > 0
-      ? artifact.versionCode
-      : versionCodeOf(artifact.versionName);
-    const available = latestCode > 0 && currentCode > 0
-      ? latestCode > currentCode
-      : compareVersionName(artifact.versionName, currentName) > 0;
+    const available = isNewerVersion(artifact.versionName, currentName, currentCode, artifact.versionCode);
 
     return { available, latest: artifact, ...base };
   });

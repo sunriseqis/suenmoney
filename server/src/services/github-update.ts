@@ -26,7 +26,8 @@ import {
   type UpdatePlatform,
 } from './update-types.ts';
 import { getDeployMode } from './deploy-mode.ts';
-import { downloadWithMirrors } from './update-mirrors.ts';
+import { apiCandidates, downloadWithMirrors, lastRankedPrefixes, mirrorUrl } from './update-mirrors.ts';
+import { serviceUnavailable } from '../lib/http-error.ts';
 import { createLogger } from '../lib/logger.ts';
 
 const log = createLogger('update');
@@ -125,34 +126,118 @@ function pickAsset(
   return best;
 }
 
-/** 列 releases（过滤 draft；prerelease 也收，因为我们的 CI 从不发 prerelease） */
+const API_ATTEMPT_LIMIT = 15;
+const API_RACE_BATCH = 5;
+const API_REQUEST_TIMEOUT_MS = 6_000;
+let apiViaCache: { prefix: string; at: number } | null = null;
+const API_VIA_TTL_MS = 30 * 60_000;
+
+function releasesUrl(): string {
+  return `${apiBase()}/repos/${config.updateGithubRepo}/releases?per_page=${String(PER_PAGE)}`;
+}
+
+function canonicalReleasesUrl(): string {
+  return `https://api.github.com/repos/${config.updateGithubRepo}/releases?per_page=${String(PER_PAGE)}`;
+}
+
+async function fetchReleasesOnce(
+  prefix: string,
+  outerSignal?: AbortSignal,
+): Promise<{ status: number; list: GithubRelease[] | null }> {
+  const targetUrl = prefix ? mirrorUrl(prefix, canonicalReleasesUrl()) : releasesUrl();
+  const signal = outerSignal
+    ? AbortSignal.any([outerSignal, AbortSignal.timeout(API_REQUEST_TIMEOUT_MS)])
+    : AbortSignal.timeout(API_REQUEST_TIMEOUT_MS);
+  const res = await fetch(targetUrl, {
+    headers: githubHeaders(),
+    signal,
+  } as never);
+  if (res.status === 404) return { status: 404, list: null };
+  if (!res.ok) return { status: res.status, list: null };
+  let parsed: unknown = null;
+  try {
+    parsed = JSON.parse(await res.text());
+  } catch {
+    parsed = null;
+  }
+  if (!Array.isArray(parsed)) return { status: res.status, list: null };
+  return { status: res.status, list: parsed as GithubRelease[] };
+}
+
+/** 列 releases（直连 + 加速镜像分批并发竞速；过滤 draft 与非本项目 tag） */
 export async function listReleases(): Promise<GithubRelease[]> {
   const repo = config.updateGithubRepo;
   if (!repo) throw new Error('未配置 SUENMONEY_UPDATE_GITHUB_REPO');
 
-  const url = `${apiBase()}/repos/${repo}/releases?per_page=${String(PER_PAGE)}`;
-  const res = await fetch(url, {
-    headers: githubHeaders(),
-    signal: AbortSignal.timeout(15_000),
-  } as never);
+  const customBase = Boolean(config.updateGithubApiBase) && apiBase() !== 'https://api.github.com';
+  if (customBase) {
+    const r = await fetchReleasesOnce('');
+    if (r.status === 404) {
+      log.warn(`Releases 查询回 404（无 Release 或私有仓库未配 token）：${repo}`);
+      return [];
+    }
+    if (!r.list) throw new Error(`GitHub Releases 查询失败：HTTP ${String(r.status)}`);
+    return r.list.filter(
+      (x) => x.draft !== true && Array.isArray(x.assets) && isOurTag(x.tag_name ?? ''),
+    );
+  }
 
-  if (res.status === 404) {
-    // 无 Release 或私有仓库未配 token —— 按无包处理，让 check 回 available=false
+  const ranked: string[] = [];
+  if (apiViaCache && Date.now() - apiViaCache.at < API_VIA_TTL_MS) ranked.push(apiViaCache.prefix);
+  for (const p of lastRankedPrefixes()) if (!ranked.includes(p)) ranked.push(p);
+  const candidates = apiCandidates({ ranked, limit: API_ATTEMPT_LIMIT });
+
+  let lastError = 'unknown';
+  let notFoundCount = 0;
+
+  // 按波次并发竞速：即使国内直连 api.github.com 丢包挂起，同波里的加速镜像也能在 ~1 秒内返回
+  for (let i = 0; i < candidates.length; i += API_RACE_BATCH) {
+    const batch = candidates.slice(i, i + API_RACE_BATCH);
+    const batchCtl = new AbortController();
+    try {
+      const winner = await Promise.any(
+        batch.map(async (prefix) => {
+          try {
+            const r = await fetchReleasesOnce(prefix, batchCtl.signal);
+            if (r.status === 404) {
+              notFoundCount += 1;
+              lastError = 'HTTP 404';
+              throw new Error('HTTP 404');
+            }
+            if (!r.list) {
+              lastError = `HTTP ${String(r.status)} 或响应不是 JSON 数组`;
+              throw new Error(lastError);
+            }
+            return { prefix, list: r.list };
+          } catch (err) {
+            if (!batchCtl.signal.aborted) {
+              lastError = err instanceof Error ? err.message : String(err);
+            }
+            throw err;
+          }
+        }),
+      );
+      batchCtl.abort();
+      apiViaCache = { prefix: winner.prefix, at: Date.now() };
+      if (winner.prefix) log.info(`Releases 查询改走加速镜像：${winner.prefix}`);
+      return winner.list.filter(
+        (x) =>
+          x.draft !== true
+          && Array.isArray(x.assets)
+          // ⚠ 只认本项目 tag：suenapp 是 suenmusic / suenweb / suenmoney 共用的发行仓库，
+          //   不过滤会把 suenmusic 的 v2.1.3 当成我们的新版本。
+          && isOurTag(x.tag_name ?? ''),
+      );
+    } catch {
+      batchCtl.abort();
+    }
+  }
+
+  if (notFoundCount === candidates.length && candidates.length > 0) {
     log.warn(`Releases 查询回 404（无 Release 或私有仓库未配 token）：${repo}`);
     return [];
   }
-  if (!res.ok) throw new Error(`GitHub Releases 查询失败：HTTP ${String(res.status)}`);
-
-  const parsed: unknown = await res.json();
-  if (!Array.isArray(parsed)) throw new Error('GitHub Releases 返回的不是数组');
-  return (parsed as GithubRelease[]).filter(
-    (x) =>
-      x.draft !== true
-      && Array.isArray(x.assets)
-      // ⚠ 只认本项目 tag：suenapp 是 suenmusic / suenweb / suenmoney 共用的发行仓库，
-      //   不过滤会把 suenmusic 的 v2.1.3 当成我们的新版本。
-      && isOurTag(x.tag_name ?? ''),
-  );
+  throw new Error(`GitHub Releases 查询失败（已试 ${String(candidates.length)} 个出口）：${lastError}`);
 }
 
 /** 清理下载残留（`*.part`）：只清超过 1 小时的，正在写的不动 */
@@ -243,12 +328,38 @@ export function cachedFilePath(
   return { path: artifact.path, fileName: artifact.fileName, size: artifact.size };
 }
 
+const inflightRefresh = new Map<UpdatePlatform, Promise<UpdateArtifact | null>>();
+const preparingVersions = new Map<UpdatePlatform, string>();
+
+/** 若该平台正在后台拉取新版本，返回正在准备的版本号 */
+export function preparingVersionFor(platform: UpdatePlatform): string | null {
+  return preparingVersions.get(platform) ?? null;
+}
+
 /**
- * 检查并把最新产物拉到本地。
+ * 检查并把最新产物拉到本地（同平台并发调用自动合并，避免竞争 .part 文件）。
  *
  * @param force true = 忽略「已是最新」的短路，强制重新核对
  */
-export async function refreshPlatform(
+export function refreshPlatform(
+  platform: UpdatePlatform,
+  force = false,
+): Promise<UpdateArtifact | null> {
+  const existing = inflightRefresh.get(platform);
+  if (existing !== undefined) {
+    return existing;
+  }
+  const task = runRefreshPlatform(platform, force).finally(() => {
+    if (inflightRefresh.get(platform) === task) {
+      inflightRefresh.delete(platform);
+    }
+    preparingVersions.delete(platform);
+  });
+  inflightRefresh.set(platform, task);
+  return task;
+}
+
+async function runRefreshPlatform(
   platform: UpdatePlatform,
   force = false,
 ): Promise<UpdateArtifact | null> {
@@ -261,9 +372,13 @@ export async function refreshPlatform(
     return cached;
   }
 
-  if (!force && cached !== null && compareVersionName(cached.versionName, picked.versionName) >= 0) {
-    return cached;
+  if (cached !== null && compareVersionName(cached.versionName, picked.versionName) >= 0) {
+    if (!force || cached.size > 0) {
+      return cached;
+    }
   }
+
+  preparingVersions.set(platform, picked.versionName);
 
   const fileName = artifactName(picked.versionName, platform);
   const dir = cacheDir(platform);
@@ -318,7 +433,20 @@ export async function checkServerUpdate(force = false): Promise<ServerUpdateResu
   const current = config.version;
 
   if (mode === 'fnos') {
-    const artifact = force ? await refreshPlatform('fnos', true) : readCachedArtifact('fnos');
+    let artifact: UpdateArtifact | null = null;
+    if (force) {
+      try {
+        artifact = await refreshPlatform('fnos', true);
+      } catch (err) {
+        log.warn(`检查套件更新失败（fnos 模式）：${err instanceof Error ? err.message : String(err)}`);
+        artifact = readCachedArtifact('fnos');
+        if (artifact === null) {
+          throw serviceUnavailable('无法连接 GitHub 查询最新版本，请稍后重试', 'update_query_failed');
+        }
+      }
+    } else {
+      artifact = readCachedArtifact('fnos');
+    }
     const latest = artifact?.versionName ?? current;
     return {
       available: artifact !== null && compareVersionName(latest, current) > 0,
@@ -331,16 +459,18 @@ export async function checkServerUpdate(force = false): Promise<ServerUpdateResu
 
   // Docker：只比版本，不拉产物
   let latestVersion = current;
+  let releases: GithubRelease[];
   try {
-    const releases = await listReleases();
-    for (const release of releases) {
-      if (!isOurTag(release.tag_name ?? '')) continue;
-      const v = versionFromTag(release.tag_name ?? '');
-      if (v === null) continue;
-      if (compareVersionName(v, latestVersion) > 0) latestVersion = v;
-    }
+    releases = await listReleases();
   } catch (err) {
     log.warn(`查询最新版本失败（docker 模式）：${err instanceof Error ? err.message : String(err)}`);
+    throw serviceUnavailable('无法连接 GitHub 查询最新版本，请检查网络或代理设置', 'update_query_failed');
+  }
+  for (const release of releases) {
+    if (!isOurTag(release.tag_name ?? '')) continue;
+    const v = versionFromTag(release.tag_name ?? '');
+    if (v === null) continue;
+    if (compareVersionName(v, latestVersion) > 0) latestVersion = v;
   }
   return {
     available: compareVersionName(latestVersion, current) > 0,

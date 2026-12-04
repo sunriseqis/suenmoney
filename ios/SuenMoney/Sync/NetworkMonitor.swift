@@ -29,7 +29,7 @@ public final class NetworkMonitor {
 
     private init() {}
 
-    private static func interfaceKind(_ path: NWPath) -> String {
+    private nonisolated static func interfaceKind(_ path: NWPath) -> String {
         if path.usesInterfaceType(.wifi) { return "wifi" }
         if path.usesInterfaceType(.cellular) { return "cellular" }
         if path.usesInterfaceType(.wiredEthernet) { return "ethernet" }

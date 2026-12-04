@@ -132,4 +132,31 @@ describe('发行仓库是多项目共用，必须按 tag 前缀过滤', () => {
     assert.equal(versionCodeOf('2.1.3'), 2_010_300);
     assert.equal(versionCodeOf('1.0.0'), 1_000_000);
   });
+
+  it('API 候选首项为直连空前缀且绝不含 https://api.github.com 前缀', async () => {
+    const { apiCandidates, mirrorUrl } = await import('../../src/services/update-mirrors.ts');
+    const list = apiCandidates({ limit: 6 });
+    assert.strictEqual(list[0], '');
+    assert.strictEqual(list.includes('https://api.github.com'), false);
+    assert.strictEqual(
+      mirrorUrl(list[0]!, 'https://api.github.com/repos/sunriseqis/suenapp/releases'),
+      'https://api.github.com/repos/sunriseqis/suenapp/releases',
+    );
+  });
+
+  it('Docker 模式下 GitHub 查询失败会抛出 503，而不是假报已是最新', async () => {
+    const { config } = await import('../../src/config.ts');
+    const { checkServerUpdate } = await import('../../src/services/github-update.ts');
+    const prevBase = config.updateGithubApiBase;
+    (config as { updateGithubApiBase: string }).updateGithubApiBase = 'http://127.0.0.1:1';
+    try {
+      await assert.rejects(
+        () => checkServerUpdate(true),
+        (err: { statusCode?: number; details?: unknown }) =>
+          err.statusCode === 503 && err.details === 'update_query_failed',
+      );
+    } finally {
+      (config as { updateGithubApiBase: string }).updateGithubApiBase = prevBase;
+    }
+  });
 });

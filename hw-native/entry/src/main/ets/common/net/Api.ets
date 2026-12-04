@@ -129,6 +129,8 @@ export interface UpdateCheckReply {
   latest: UpdateArtifact | null;
   downloadPath: string;
   downloadToken: string;
+  preparing?: boolean;
+  latestVersion?: string | null;
 }
 
 // ── 报表 ────────────────────────────────────────────────────────────────────

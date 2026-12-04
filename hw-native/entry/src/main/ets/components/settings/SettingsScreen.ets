@@ -720,17 +720,44 @@ export struct SettingsScreen {
       return;
     }
     this.updateChecking = true;
+    this.updateMessage = '检查中…';
     try {
-      const r = await Api.checkUpdate('harmony', this.selfVersionName(), this.selfVersionCode(), true);
+      const vName = this.selfVersionName();
+      const vCode = this.selfVersionCode();
+      let r = await Api.checkUpdate('harmony', vName, vCode, true);
+      if ((!r.available || r.latest === null) && r.preparing === true) {
+        const verLabel = (r.latestVersion !== undefined && r.latestVersion !== null && r.latestVersion !== '')
+          ? r.latestVersion
+          : '新版本';
+        for (let i = 0; i < 3; i++) {
+          this.updateMessage = `发现新版本 ${verLabel}，服务端正在准备安装包…`;
+          await new Promise<void>((resolve) => setTimeout(resolve, 3000));
+          r = await Api.checkUpdate('harmony', vName, vCode, false);
+          if (r.available && r.latest !== null) {
+            break;
+          }
+          if (r.preparing !== true) {
+            break;
+          }
+        }
+      }
       if (!r.available || r.latest === null) {
-        this.updateMessage = '已是最新版本';
+        if (r.preparing === true) {
+          const verLabel = (r.latestVersion !== undefined && r.latestVersion !== null && r.latestVersion !== '')
+            ? r.latestVersion
+            : '新版本';
+          this.updateMessage = `发现新版本 ${verLabel}，服务端仍在后台下载，请稍后再点一次`;
+        } else {
+          this.updateMessage = `已是最新版本（v${vName}）`;
+        }
         return;
       }
       const latest = r.latest;
       const ver = latest.versionName;
       this.updateMessage = `发现新版本 ${ver}，正在打开下载…`;
       // 必须把 fileName 拼进路径：浏览器/侧签工具靠 URL 后缀认安装包类型
-      const url = `${ServerConfig.get().baseUrl}${r.downloadPath}/${encodeURIComponent(latest.fileName)}`
+      const base = ServerRouter.current !== '' ? ServerRouter.current : ServerConfig.get().baseUrl;
+      const url = `${base}${r.downloadPath}/${encodeURIComponent(latest.fileName)}`
         + `?platform=harmony&token=${encodeURIComponent(r.downloadToken)}`;
       const ctx = this.getUIContext().getHostContext() as common.UIAbilityContext;
       await ctx.startAbility({ action: 'ohos.want.action.viewData', uri: url });
