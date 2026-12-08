@@ -413,3 +413,180 @@ describe('备份轮转正则（.mn 产物）', () => {
     assert.match(name, /\.mn$/, '产物后缀必须是 .mn');
   });
 });
+
+/**
+ * 轮转不得删掉刚上传的文件（真实故障回归）。
+ *
+ * 用户现场：远端 3 个旧格式产物
+ *   suenmoney-backup-20261030-005632-lduu.sqlite
+ *   suenmoney-backup-20261031-005632-m3he.sqlite
+ *   suenmoney-backup-20261101-003140.sqlite
+ * 每次点「立即上传」，前端提示「已上传 suenmoney-backup-YYYY-MM-DD.mn」，
+ * 但远端始终只有那 3 个旧文件 —— 新文件被轮转**立刻删掉**。
+ *
+ * 根因：轮转按文件名字符串倒序取前 3、其余 DELETE，且没排除刚上传的文件。
+ * 旧格式（紧凑日期）在字符串上永远压过新格式（带横线）：`1`(0x31) > `-`(0x2D)，
+ * 与日期新旧无关。3 个旧文件占满名额 → 新文件排第 4 → 被删。
+ *
+ * 这里用**会真的存文件**的假 WebDAV 服务端锁死行为（旧测试的假服务端对什么都回 201、
+ * PROPFIND 回空 multistatus，轮转分支从未被执行，所以这个 bug 漏了很久）。
+ */
+describe('轮转不得删掉刚上传的文件（真实存文件的服务端）', () => {
+  let server: import('node:http').Server;
+  let base = '';
+  /** 远端目录里的文件：名 → 字节数 */
+  let files = new Map<string, number>();
+  /** 远端文件最后修改时间：名 → epoch ms（null = 服务端不给 getlastmodified） */
+  let mtimes = new Map<string, number | null>();
+  const deleted: string[] = [];
+  /** 为 false 时 PROPFIND 不返回 getlastmodified / getcontentlength */
+  let withMeta = true;
+
+  const propfindXml = (dir: string): string => {
+    const b = dir.endsWith('/') ? dir : dir + '/';
+    let xml = `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">`;
+    xml += `<d:response><d:href>${b}</d:href><d:propstat><d:prop>`;
+    if (withMeta) xml += `<d:getlastmodified>Mon, 01 Dec 2026 00:00:00 GMT</d:getlastmodified>`;
+    xml += `</d:prop></d:propstat></d:response>`;
+    for (const [name, size] of files) {
+      xml += `<d:response><d:href>${b}${name}</d:href><d:propstat><d:prop>`;
+      if (withMeta) {
+        const t = mtimes.get(name);
+        xml += `<d:getlastmodified>${new Date(t ?? Date.now()).toUTCString()}</d:getlastmodified>`;
+        xml += `<d:getcontentlength>${size}</d:getcontentlength>`;
+      }
+      xml += `</d:prop></d:propstat></d:response>`;
+    }
+    xml += '</d:multistatus>';
+    return xml;
+  };
+
+  before(async () => {
+    server = createServer((req, res) => {
+      const p = decodeURIComponent(new URL(req.url ?? '/', 'http://x').pathname);
+      const chunks: Buffer[] = [];
+      req.on('data', (c) => chunks.push(c as Buffer));
+      req.on('end', () => {
+        const body = Buffer.concat(chunks);
+        if (req.method === 'PROPFIND') {
+          res.writeHead(207, { 'Content-Type': 'application/xml' });
+          res.end(propfindXml(p));
+          return;
+        }
+        if (req.method === 'MKCOL') { res.writeHead(201); res.end(); return; }
+        if (req.method === 'PUT') {
+          const name = p.split('/').pop() ?? '';
+          files.set(name, body.length);
+          mtimes.set(name, Date.now());
+          res.writeHead(201);
+          res.end();
+          return;
+        }
+        if (req.method === 'DELETE') {
+          const name = p.split('/').pop() ?? '';
+          files.delete(name);
+          mtimes.delete(name);
+          deleted.push(name);
+          res.writeHead(204);
+          res.end();
+          return;
+        }
+        res.writeHead(405);
+        res.end();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    base = `http://127.0.0.1:${(server.address() as import('node:net').AddressInfo).port}`;
+  });
+
+  after(async () => {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+
+  const cfg = () => ({
+    url: base,
+    username: 'u',
+    password: 'pw-123456',
+    path: '/dav',
+    isEnabled: true,
+    passphrase: 'abc123',
+  });
+
+  /** 用户现场：3 个旧格式产物，日期都早于今天 */
+  const seedLegacyFiles = (): void => {
+    files = new Map([
+      ['suenmoney-backup-20261030-005632-lduu.sqlite', 100],
+      ['suenmoney-backup-20261031-005632-m3he.sqlite', 100],
+      ['suenmoney-backup-20261101-003140.sqlite', 100],
+    ]);
+    mtimes = new Map([
+      ['suenmoney-backup-20261030-005632-lduu.sqlite', Date.parse('2026-10-30T00:00:00Z')],
+      ['suenmoney-backup-20261031-005632-m3he.sqlite', Date.parse('2026-10-31T00:00:00Z')],
+      ['suenmoney-backup-20261101-003140.sqlite', Date.parse('2026-11-01T00:00:00Z')],
+    ]);
+    deleted.length = 0;
+  };
+
+  test('3 个旧格式文件占满名额时，新上传的文件必须留在远端', async () => {
+    seedLegacyFiles();
+    const r = await runWebdavBackup(getDatabase(), cfg());
+
+    assert.ok(
+      files.has(r.filename),
+      `刚上传的 ${r.filename} 必须还在远端，实际远端只剩：${[...files.keys()].join(', ')}`,
+    );
+    assert.ok(
+      !deleted.includes(r.filename),
+      `轮转绝不能删掉刚上传的 ${r.filename}，实际删了：${deleted.join(', ')}`,
+    );
+    assert.equal(getWebdavStatus(getDatabase()).lastBackupStatus, 'success');
+  });
+
+  test('服务端不给 getlastmodified 时（纯文件名排序）也不能删掉新文件', async () => {
+    seedLegacyFiles();
+    withMeta = false;
+    try {
+      const r = await runWebdavBackup(getDatabase(), cfg());
+      assert.ok(files.has(r.filename), `纯文件名排序下 ${r.filename} 也必须保留`);
+      assert.ok(!deleted.includes(r.filename));
+    } finally {
+      withMeta = true;
+    }
+  });
+
+  test('按 getlastmodified 排序：保留最新的 3 份，删最旧的', async () => {
+    seedLegacyFiles();
+    const r = await runWebdavBackup(getDatabase(), cfg());
+
+    // 旧 3 份 + 新 1 份 = 4 份，保留最新 3 份 → 删掉最旧的那份（10-30）
+    assert.deepEqual(deleted, ['suenmoney-backup-20261030-005632-lduu.sqlite']);
+    assert.ok(files.has(r.filename));
+    assert.ok(files.has('suenmoney-backup-20261101-003140.sqlite'));
+  });
+
+  test('上传后校验：远端查不到文件时必须报错并写 error 状态（不许假报成功）', async () => {
+    seedLegacyFiles();
+    // 让 PUT 之后服务端「查不到」刚上传的文件 —— 模拟端点不规矩/被反代吞掉
+    const origPut = files.set.bind(files);
+    let swallowed = false;
+    files.set = ((k: string, v: number) => {
+      if (!swallowed) {
+        swallowed = true;
+        return files; // PUT 收到但不落盘
+      }
+      return origPut(k, v);
+    }) as typeof files.set;
+
+    try {
+      await assert.rejects(runWebdavBackup(getDatabase(), cfg()), (err: { message?: string }) => {
+        assert.match(err.message ?? '', /备份未生效|找不到/);
+        return true;
+      });
+      const status = getWebdavStatus(getDatabase());
+      assert.equal(status.lastBackupStatus, 'error', '校验失败必须落 error 状态');
+      assert.match(status.lastBackupMessage ?? '', /找不到|未生效/);
+    } finally {
+      delete (files as { set?: unknown }).set;
+    }
+  });
+});

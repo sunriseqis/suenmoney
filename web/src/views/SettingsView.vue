@@ -702,12 +702,35 @@ const webdavPassphrase = ref('');
 const webdavPassphraseSet = computed(() => webdav.value?.hasPassphrase === true);
 const webdavTesting = ref(false);
 const webdavMessage = ref<string | null>(null);
+/**
+ * 上次备份状态（服务端 `webdav_backup_status`）。
+ *
+ * ⚠ 以前这张卡只有一个 toast，备份到底成没成、什么时候成的、失败原因是什么
+ * 全都看不到 —— 服务端轮转把刚上传的文件删掉时，界面上仍然只有一句「已上传 xxx」。
+ * 所以状态必须常驻显示，而不是只靠一次性的提示。
+ */
+const webdavStatus = ref<{
+  lastBackupAt: string | null;
+  lastBackupStatus: 'success' | 'error' | null;
+  lastBackupMessage: string | null;
+  lastBackupFilename: string | null;
+} | null>(null);
+
+/** 上次备份时间 → 本地可读文案（UTC ISO → 本地时区） */
+const webdavLastAtText = computed(() => {
+  const at = webdavStatus.value?.lastBackupAt;
+  if (!at) return '';
+  const d = new Date(at);
+  if (Number.isNaN(d.getTime())) return at;
+  return d.toLocaleString('zh-CN', { hour12: false });
+});
 
 
 async function loadWebdav(): Promise<void> {
   try {
     const res = await webdavBackup.get();
     webdav.value = res.config;
+    webdavStatus.value = res.status ?? null;
     if (res.config) {
       webdavUrl.value = res.config.url;
       webdavUser.value = res.config.username;
@@ -716,6 +739,7 @@ async function loadWebdav(): Promise<void> {
     }
   } catch {
     webdav.value = null;
+    webdavStatus.value = null;
   }
 }
 
@@ -785,6 +809,9 @@ async function runWebdavBackup(): Promise<void> {
     toast.show(`已上传 ${res.filename}`);
   } catch (error) {
     toast.show(errText(error, '备份失败'));
+  } finally {
+    // 无论成败都要刷新状态：服务端刚写了 lastBackupStatus（含失败原因）
+    await loadWebdav();
   }
 }
 
@@ -1202,6 +1229,24 @@ onMounted(() => {
             立即上传到 WebDAV
           </PBtn>
         </div>
+        <!-- 上次备份结果常驻显示：toast 会消失，状态不会 -->
+        <p v-if="webdavStatus?.lastBackupAt" class="set-s" style="display: block; margin-top: 8px">
+          <template v-if="webdavStatus.lastBackupStatus === 'success'">
+            ✅ 上次备份成功：{{ webdavLastAtText }}
+            <template v-if="webdavStatus.lastBackupFilename">
+              · <code>{{ webdavStatus.lastBackupFilename }}</code>
+            </template>
+          </template>
+          <template v-else>
+            ❌ 上次备份失败：{{ webdavLastAtText }}
+            <template v-if="webdavStatus.lastBackupMessage">
+              · {{ webdavStatus.lastBackupMessage }}
+            </template>
+          </template>
+        </p>
+        <p v-else class="set-s" style="display: block; margin-top: 8px">
+          还没有备份记录。
+        </p>
         <div class="stack--sm" style="margin-top: 12px">
           <PField label="WebDAV 地址" id="wd-url">
             <PInput id="wd-url" v-model="webdavUrl" placeholder="https://dav.example.com/suenmoney" />

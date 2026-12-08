@@ -10,8 +10,11 @@
 import type { DatabaseSync } from 'node:sqlite';
 
 import { badGateway, badRequest } from '../../lib/http-error.ts';
+import { createLogger } from '../../lib/logger.ts';
 import { buildPackage } from './transfer.ts';
 import { MnFormatError, mnFileName, packMn, unpackMn } from '../../lib/backup-crypto.ts';
+
+const log = createLogger('webdav');
 
 export interface WebdavConfig {
   url: string;
@@ -152,6 +155,86 @@ export function extractBackupHrefs(xmlText: string): string[] {
     }
   }
   return hrefs;
+}
+
+/** 远端一个备份文件的元信息（来自 PROPFIND 的单个 `<response>` 块） */
+export interface RemoteBackupEntry {
+  name: string;
+  /** 最后修改时间（epoch ms）。服务端没给 `getlastmodified` 或解析失败时为 null */
+  lastModified: number | null;
+  /** 文件字节数。服务端没给 `getcontentlength` 或解析失败时为 null */
+  size: number | null;
+}
+
+/**
+ * 从 PROPFIND 的 multistatus XML 里解析出每个文件的「文件名 + 修改时间 + 大小」。
+ *
+ * 为什么不能只用 `extractBackupHrefs`：轮转要判断「哪 3 个最新」，而**文件名排序
+ * 不可靠** —— 历史产物是 `suenmoney-backup-20261030-005632-lduu.sqlite`（紧凑日期），
+ * 新产物是 `suenmoney-backup-2026-12-08.mn`（带横线）。字符串比较在 `suenmoney-backup-2026`
+ * 之后的第一个字符就分出胜负：`1`(0x31) > `-`(0x2D)，于是**任何旧格式文件都永远排在
+ * 新格式文件前面**，与日期新旧完全无关。三个旧文件一旦占满保留名额，之后每次上传的
+ * 新文件都会被立刻删掉（实测复现）。
+ *
+ * 所以这里把 `getlastmodified` 一起解析出来，排序优先用真实时间。
+ */
+export function extractBackupEntries(xmlText: string): RemoteBackupEntry[] {
+  const blocks =
+    xmlText.match(/<(?:[a-zA-Z0-9_-]+:)?response[\s>][\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?response>/gi) ?? [];
+  const entries: RemoteBackupEntry[] = [];
+  for (const block of blocks) {
+    const hrefMatch = /<(?:[a-zA-Z0-9_-]+:)?href>([^<]+)<\/(?:[a-zA-Z0-9_-]+:)?href>/i.exec(block);
+    if (!hrefMatch?.[1]) continue;
+    let href = hrefMatch[1];
+    try {
+      href = decodeURIComponent(href);
+    } catch {
+      // 个别服务端返回非法百分号编码：按原样用，不让整次轮转失败
+    }
+    const segs = href.split('/');
+    const name = segs[segs.length - 1] || segs[segs.length - 2] || '';
+    if (name === '') continue;
+
+    const lmMatch = /<(?:[a-zA-Z0-9_-]+:)?getlastmodified>([^<]+)<\/(?:[a-zA-Z0-9_-]+:)?getlastmodified>/i
+      .exec(block);
+    let lastModified: number | null = null;
+    if (lmMatch?.[1]) {
+      const t = Date.parse(lmMatch[1].trim());
+      if (Number.isFinite(t)) lastModified = t;
+    }
+
+    const clMatch = /<(?:[a-zA-Z0-9_-]+:)?getcontentlength>([^<]+)<\/(?:[a-zA-Z0-9_-]+:)?getcontentlength>/i
+      .exec(block);
+    let size: number | null = null;
+    if (clMatch?.[1]) {
+      const n = Number(clMatch[1].trim());
+      if (Number.isFinite(n) && n >= 0) size = n;
+    }
+
+    entries.push({ name, lastModified, size });
+  }
+  return entries;
+}
+
+/** 本项目备份产物的文件名（当前 `.mn` 与历史 `.sqlite`） */
+const BACKUP_NAME_RE = /^suenmoney-(?:backup|snapshot)-[\w.-]+\.(?:mn|sqlite)$/;
+
+/**
+ * 按「最新在前」给远端备份排序。
+ *
+ * 全部条目都带 `getlastmodified` 时用真实时间排序；**只要有一个缺时间戳就整体退回
+ * 文件名排序** —— 混用两套比较基准会破坏传递性（a/b 比时间、b/c 比名字、a/c 又比时间），
+ * 排序结果不确定，「保留最新 3 份」就可能挑错。
+ */
+export function sortBackupsNewestFirst(entries: RemoteBackupEntry[]): RemoteBackupEntry[] {
+  const allHaveTime = entries.length > 0 && entries.every((e) => e.lastModified !== null);
+  return [...entries].sort((a, b) => {
+    if (allHaveTime) {
+      const diff = (b.lastModified ?? 0) - (a.lastModified ?? 0);
+      if (diff !== 0) return diff;
+    }
+    return b.name.localeCompare(a.name);
+  });
 }
 
 /**
@@ -387,7 +470,18 @@ export async function runWebdavBackup(
     throwForStatus(putRes.status, '上传加密备份');
   }
 
-  // 轮转清理远程旧备份：只保留最近 3 天（3 份）
+  log.info(`已 PUT ${targetFileUrl}（HTTP ${putRes.status}，${fileBuffer.length} 字节）`);
+
+  /**
+   * 轮转清理远程旧备份：只保留最近 3 份。
+   *
+   * ⚠ **删除名单必须排除 `targetFilename`**。曾经只按文件名字符串倒序取前 3、
+   * 其余全删，而旧格式产物（`suenmoney-backup-20261030-….sqlite`，紧凑日期）在字符串上
+   * 永远压过新格式（`suenmoney-backup-2026-12-08.mn`，带横线）：`1`(0x31) > `-`(0x2D)。
+   * 远端一旦有 3 个旧格式文件占满名额，**每次刚上传的新文件都会被立刻删掉**，
+   * 而代码照旧写 `success`、前端照旧提示「已上传」—— 用户看到的正是「备份没成功」。
+   */
+  const deleted: string[] = [];
   try {
     const listRes = await webdavFetch(
       dirUrl,
@@ -396,41 +490,80 @@ export async function runWebdavBackup(
     );
     if (listRes.status === 207 || listRes.status === 200) {
       const xml = await listRes.text();
-      const hrefs = extractBackupHrefs(xml);
-      const backupNames = [
-        ...new Set(
-          hrefs
-            .map((h) => {
-              const segs = h.split('/');
-              return segs[segs.length - 1] || segs[segs.length - 2] || '';
-            })
-            /*
-             * ⚠ 后缀必须与 `mnFileName()` 的产物一致（`.mn`）。
-             * 曾经的正则是 `\.sqlite$` —— 与实际产物 `.mn` 永远匹配不上，
-             * 于是 `backupNames` 恒为空数组、`KEEP_COUNT` 分支永不执行，
-             * 远端备份**只增不删**，"只保留最近 3 份"从未生效。
-             * 保留 `\.sqlite$` 分支只为清理早期版本留下的旧文件。
-             */
-            .filter((name) => /^suenmoney-(?:backup|snapshot)-[\w.-]+\.(?:mn|sqlite)$/.test(name)),
-        ),
-      ];
-      backupNames.sort((a, b) => b.localeCompare(a)); // 按时间倒序，最新的在前
+      const seen = new Set<string>();
+      const entries: RemoteBackupEntry[] = [];
+      for (const e of extractBackupEntries(xml)) {
+        if (!BACKUP_NAME_RE.test(e.name) || seen.has(e.name)) continue;
+        seen.add(e.name);
+        entries.push(e);
+      }
 
       const KEEP_COUNT = 3;
-      if (backupNames.length > KEEP_COUNT) {
-        const toDelete = backupNames.slice(KEEP_COUNT);
-        for (const oldFile of toDelete) {
-          // 删旧备份失败不阻断本次备份：留着只是占空间，丢的是「轮转」不是「备份」
-          await webdavFetch(
-            `${dirUrl}${oldFile}`,
-            { method: 'DELETE', headers: { Authorization: authHeader } },
-            '删除超期备份',
-          ).catch(() => {});
+      const toDelete = sortBackupsNewestFirst(entries)
+        .slice(KEEP_COUNT)
+        .map((e) => e.name)
+        // 刚上传的那份无论排第几都绝不能删 —— 备份成功是本次调用的唯一目的
+        .filter((name) => name !== targetFilename);
+
+      for (const oldFile of toDelete) {
+        // 删旧备份失败不阻断本次备份：留着只是占空间，丢的是「轮转」不是「备份」
+        const delRes = await webdavFetch(
+          `${dirUrl}${oldFile}`,
+          { method: 'DELETE', headers: { Authorization: authHeader } },
+          '删除超期备份',
+        ).catch(() => null);
+        if (delRes !== null && (delRes.status < 200 || delRes.status >= 300)) {
+          log.warn(`删除超期备份 ${oldFile} 返回 HTTP ${delRes.status}，保留`);
+          continue;
         }
+        deleted.push(oldFile);
       }
+      if (deleted.length > 0) log.info(`轮转删除：${deleted.join(', ')}`);
     }
   } catch (pruneErr) {
-    console.warn('WebDAV 远程旧备份清理警告：', pruneErr);
+    // 轮转失败不影响本次备份（文件已经 PUT 上去了），但必须留下痕迹
+    log.warn(`WebDAV 远程旧备份清理警告：${pruneErr instanceof Error ? pruneErr.message : String(pruneErr)}`);
+  }
+
+  /**
+   * **上传后必须回查一次**。
+   *
+   * PUT 返回 2xx 并不等于文件真的在远端：轮转可能刚把它删掉（就是上面那个 bug），
+   * 也可能是端点本身不规矩（Alist/OpenList 类网关错误时也回 HTTP 200 + JSON 错误体、
+   * 反代 ack 了 PUT 却没转发）。只认状态码的话，失败和成功在代码眼里一模一样，
+   * 用户只会看到「已上传 xxx」而远端什么都没有。
+   */
+  let verifyError = '';
+  try {
+    const verifyRes = await webdavFetch(
+      dirUrl,
+      { method: 'PROPFIND', headers: { Authorization: authHeader, Depth: '1' } },
+      '校验上传结果',
+    );
+    if (verifyRes.status !== 207 && verifyRes.status !== 200) {
+      verifyError = `无法确认上传结果（PROPFIND 返回 HTTP ${verifyRes.status}）`;
+    } else {
+      const found = extractBackupEntries(await verifyRes.text()).find((e) => e.name === targetFilename);
+      if (found === undefined) {
+        verifyError = `远端找不到刚上传的 ${targetFilename}（上传未生效，或被轮转清理删掉）`;
+      } else if (found.size !== null && found.size !== fileBuffer.length) {
+        verifyError =
+          `远端 ${targetFilename} 大小与上传不一致（上传 ${fileBuffer.length} 字节，远端 ${found.size} 字节）`;
+      }
+    }
+  } catch (verifyErr) {
+    verifyError = `无法确认上传结果：${verifyErr instanceof Error ? verifyErr.message : String(verifyErr)}`;
+  }
+
+  if (verifyError !== '') {
+    log.error(`WebDAV 备份校验失败：${verifyError}`);
+    saveWebdavStatus(db, {
+      lastBackupAt: new Date().toISOString(),
+      lastBackupStatus: 'error',
+      lastBackupMessage: verifyError,
+      lastBackupFilename: targetFilename,
+    });
+    throw badGateway(`WebDAV 备份未生效：${verifyError}`);
   }
 
   const uploadedAt = new Date().toISOString();
@@ -440,6 +573,7 @@ export async function runWebdavBackup(
     lastBackupMessage: '备份成功',
     lastBackupFilename: targetFilename,
   });
+  log.info(`WebDAV 备份成功：${targetFilename}（${fileBuffer.length} 字节）`);
 
   return {
     filename: targetFilename,
